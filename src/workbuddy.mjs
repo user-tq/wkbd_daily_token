@@ -400,6 +400,11 @@ export function prepareChatBody(body) {
     obj.max_tokens = obj.max_completion_tokens;
   }
   delete obj.max_completion_tokens;
+  // reasoning models burn max_tokens on reasoning_content first — a tiny cap leaves
+  // zero budget for the actual answer and the client sees an empty reply
+  if (REASONING_MODEL_PATTERN.test(String(obj.model || '')) && typeof obj.max_tokens === 'number' && obj.max_tokens < REASONING_MIN_TOKENS) {
+    obj.max_tokens = REASONING_MIN_TOKENS;
+  }
   // normalize tool_choice
   const choice = obj.tool_choice;
   if (typeof choice === 'string' && choice.trim().toLowerCase() === 'none') {
@@ -552,6 +557,9 @@ const HARD_CREDIT_MARKERS = [
 ];
 const SESSION_DEAD_MARKERS = ['Offline user session not found', '12153'];
 const POLICY_REJECT_MARKERS = ['request illegal', '"code":11140', 'unapproved channel', '"code":11128'];
+
+const REASONING_MODEL_PATTERN = /kimi-k3|deepseek-r1|thinking|reason/i;
+const REASONING_MIN_TOKENS = 512;
 
 export function classifyError(status, body = '') {
   if (status === 402) return 'hard_credit';
