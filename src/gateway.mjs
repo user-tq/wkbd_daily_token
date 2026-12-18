@@ -122,13 +122,21 @@ export function createGateway(cfg, { accountsStore }) {
         return;
       }
 
+      // Model may be "<account-id>/<workbuddy-model>" — pin that account first
+      // and strip the prefix before forwarding. Plain model ids go round-robin.
+      const requestedModel = typeof body.model === 'string' ? body.model : '';
+      const slash = requestedModel.indexOf('/');
+      const pinned = slash > 0 ? allEnabled.find(a => a.id === requestedModel.slice(0, slash)) : null;
+      if (pinned) body.model = requestedModel.slice(slash + 1);
+      const candidates = pinned ? [pinned, ...allEnabled.filter(a => a.id !== pinned.id)] : allEnabled;
+
       // Try each account with failover on credit exhaustion / 429 / 401
       const used = new Set();
       async function tryNext() {
-        if (used.size >= allEnabled.length) return null;
+        if (used.size >= candidates.length) return null;
         // pick next unused account
         let account;
-        for (const a of allEnabled) {
+        for (const a of candidates) {
           if (!used.has(a.id)) { account = a; break; }
         }
         used.add(account.id);
@@ -136,8 +144,11 @@ export function createGateway(cfg, { accountsStore }) {
         // ensure token
         let current = account;
         try {
-          if (!current.credentials?.accessToken) throw { code: 'NO_TOKEN' };
-          if (current.credentials.expiresAtMs && current.credentials.expiresAtMs - Date.now() < 3600*1000) {
+          if (!current.credentials?.accessToken) {
+            // no access token yet — refresh once from refreshToken
+            if (!current.credentials?.refreshToken) throw { code: 'NO_TOKEN' };
+            current = await accountsStore.refresh(account.id);
+          } else if (current.credentials.expiresAtMs && current.credentials.expiresAtMs - Date.now() < 3600*1000) {
             current = await accountsStore.refresh(account.id);
           }
         } catch (e) {
