@@ -551,7 +551,7 @@ const HARD_CREDIT_MARKERS = [
   'not enough credit', '积分不足', '额度不足', '余额不足', '积分用完', '额度用尽', '没有积分'
 ];
 const SESSION_DEAD_MARKERS = ['Offline user session not found', '12153'];
-const POLICY_REJECT_MARKERS = ['request illegal', '"code":11140'];
+const POLICY_REJECT_MARKERS = ['request illegal', '"code":11140', 'unapproved channel', '"code":11128'];
 
 export function classifyError(status, body = '') {
   if (status === 402) return 'hard_credit';
