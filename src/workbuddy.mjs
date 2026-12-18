@@ -342,19 +342,57 @@ export async function listModels(account) {
 // ────────────────────────────────────────────────────────────────────────────
 // 6. CHAT COMPLETIONS (streaming passthrough)
 // ────────────────────────────────────────────────────────────────────────────
+function contentIsEmpty(content) {
+  if (content == null) return true;
+  if (typeof content === 'string') return content.trim() === '';
+  if (Array.isArray(content)) {
+    if (!content.length) return true;
+    return content.every(p => {
+      if (typeof p === 'string') return p.trim() === '';
+      if (!p || typeof p !== 'object') return true;
+      if (p.type === 'text' || typeof p.text === 'string') return !String(p.text || '').trim();
+      return false; // image_url / file 等非文本内容视为非空
+    });
+  }
+  return false;
+}
+
+// Upstream rejects the whole request with 11151 "a message has empty content" if any
+// message has empty content. Drop empty user/system/assistant messages, and replace
+// empty tool-related content with a non-empty placeholder to keep the call pairing intact.
+export function sanitizeMessages(messages) {
+  if (!Array.isArray(messages)) return messages;
+  const cleaned = [];
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    if (msg.role === 'developer') msg.role = 'system';
+    const hasTools = (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) || !!msg.function_call;
+    if (contentIsEmpty(msg.content)) {
+      if (msg.role === 'assistant' && hasTools) {
+        msg.content = '(tool call)';
+      } else if (msg.role === 'tool' || msg.role === 'function') {
+        msg.content = '(empty result)';
+      } else {
+        continue;
+      }
+    }
+    cleaned.push(msg);
+  }
+  return cleaned;
+}
+
 // Prepares the request body (mirrors prepareChatBody from workbuddy-core.mjs)
 export function prepareChatBody(body) {
   const obj = typeof body === 'string' ? JSON.parse(body) : body;
   if (!obj || typeof obj !== 'object') return body;
   obj.stream = true;
   if (Array.isArray(obj.messages)) {
-    for (const msg of obj.messages) {
-      if (msg && msg.role === 'developer') msg.role = 'system';
-    }
-    // ensureSystemHead: prepend a system if the list starts with non-system
+    obj.messages = sanitizeMessages(obj.messages);
+    // upstream requires the first message to be a system prompt (error 11128);
+    // use non-empty content so it doesn't trip the empty-message check (11151)
     const first = obj.messages[0];
     if (first && first.role !== 'system') {
-      obj.messages.unshift({ role: 'system', content: '' });
+      obj.messages.unshift({ role: 'system', content: 'You are a helpful assistant.' });
     }
   }
   // drop max_completion_tokens if max_tokens set

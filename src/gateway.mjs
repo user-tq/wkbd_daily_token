@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { logger } from './logger.mjs';
-import { chatCompletions, listModels, classifyError, prepareChatBody, refreshToken } from './workbuddy.mjs';
+import { chatCompletions, listModels, classifyError, prepareChatBody, sanitizeMessages, refreshToken } from './workbuddy.mjs';
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), 'public');
 const STATIC_FILES = {
@@ -135,6 +135,20 @@ export function createGateway(cfg, { accountsStore, admin }) {
         res.statusCode = 400;
         res.end(JSON.stringify({ error: { message: 'Invalid JSON', type: 'invalid_request_error' } }));
         return;
+      }
+
+      // Strip empty-content messages before forwarding (upstream rejects them with 11151)
+      if (Array.isArray(body.messages)) {
+        const before = body.messages.length;
+        body.messages = sanitizeMessages(body.messages);
+        if (body.messages.length !== before) {
+          logger.warn(`[chat] dropped ${before - body.messages.length} empty message(s) from request`);
+        }
+        if (!body.messages.length) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ error: { message: '对话中没有有效消息（所有消息内容均为空）', type: 'invalid_request_error' } }));
+          return;
+        }
       }
 
       const allEnabled = accountsStore.list().filter(a => a.enabled);
