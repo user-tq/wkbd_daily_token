@@ -1,0 +1,51 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 7890,
+    "apiKey": "change-this-to-a-long-random-string",
+    "adminToken": null
+  },
+  "scheduler": {
+    "enabled": true,
+    "defaultHour": 10,
+    "defaultMinute": 0,
+    "jitterMinutes": 30,
+    "timezone": "Asia/Shanghai",
+    "retryMinutes": 30,
+    "startupCheckin": true
+  },
+  "dataDir": null,
+  "accounts": [
+    {
+      "id": "wb-intl-01",
+      "label": "WorkBuddy AI · 账号 01",
+      "edition": "ai",
+      "domain": "www.workbuddy.ai",
+      "principal": "",
+      "refreshToken": "eyJhbGciOi...REFRESH_TOKEN_HERE...",
+      "accessToken": "eyJhbGciOi...ACCESS_TOKEN_HERE...（可留空，首次运行会刷新）",
+      "expiresAtMs": null,
+      "proxyUrl": null,
+      "checkin": {
+        "enabled": true,
+        "hour": 10,
+        "minute": 15,
+        "jitterMinutes": 25
+      }
+    },
+    {
+      "id": "wb-intl-02",
+      "label": "WorkBuddy AI · 账号 02",
+      "edition": "ai",
+      "domain": "www.workbuddy.ai",
+      "refreshToken": "eyJhbGciOi...另一个 REFRESH_TOKEN...",
+      "accessToken": "",
+      "checkin": {
+        "enabled": true,
+        "hour": 11,
+        "minute": 0,
+        "jitterMinutes": 30
+      }
+    }
+  ]
+}

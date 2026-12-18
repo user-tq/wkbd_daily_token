@@ -1,0 +1,29 @@
+{
+  "name": "wkbd_daily_token",
+  "version": "0.1.0",
+  "description": "Standalone WorkBuddy (AI International / CN) multi-account daily check-in + OpenAI-compatible reverse proxy with account rotation. No DSH dependency, LAN-only.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "bin": {
+    "wkbd": "src/index.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "dev": "node --watch src/index.mjs",
+    "checkin": "node src/index.mjs --checkin-once"
+  },
+  "keywords": [
+    "workbuddy",
+    "checkin",
+    "reverse-proxy",
+    "openai-compatible",
+    "ai-proxy"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "undici": "^8.14.1"
+  }
+}

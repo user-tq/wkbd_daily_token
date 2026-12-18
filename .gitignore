@@ -1,0 +1,6 @@
+node_modules/
+data/
+*.log
+accounts.json
+.DS_Store
+wkbd.config.json
