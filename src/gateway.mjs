@@ -1,43 +1,67 @@
 import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import { logger } from './logger.mjs';
 import { chatCompletions, listModels, classifyError, prepareChatBody, refreshToken } from './workbuddy.mjs';
 
-// Round-robin iterator over enabled accounts
-function roundRobin(accounts) {
-  let idx = 0;
-  return {
-    next() {
-      if (!accounts.length) return null;
-      const a = accounts[idx % accounts.length];
-      idx++;
-      return a;
-    }
-  };
-}
+const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), 'public');
+const STATIC_FILES = {
+  '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
+  '/index.html': { file: 'index.html', type: 'text/html; charset=utf-8' },
+  '/styles.css': { file: 'styles.css', type: 'text/css; charset=utf-8' },
+  '/app.js': { file: 'app.js', type: 'application/javascript; charset=utf-8' }
+};
+const PUBLIC_PATHS = new Set(['/health', '/favicon.ico', ...Object.keys(STATIC_FILES)]);
 
-export function createGateway(cfg, { accountsStore }) {
+export function createGateway(cfg, { accountsStore, admin }) {
+  // Rotates starting account across requests when model is given without an account prefix
+  let rrCounter = 0;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
     const pathname = url.pathname;
 
     // ────── CORS ──────
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Admin-Key');
 
     if (req.method === 'OPTIONS') { res.statusCode = 204; res.end(); return; }
 
-    // ────── API Key check (except /health) ──────
+    // ────── Static admin page (no auth) ──────
+    if (req.method === 'GET' && pathname === '/favicon.ico') { res.statusCode = 204; res.end(); return; }
+    if (req.method === 'GET' && STATIC_FILES[pathname]) {
+      try {
+        const content = await readFile(join(PUBLIC_DIR, STATIC_FILES[pathname].file));
+        res.statusCode = 200;
+        res.setHeader('Content-Type', STATIC_FILES[pathname].type);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.end(content);
+      } catch (e) {
+        logger.warn('[static] failed to read', pathname, e.message);
+        res.statusCode = 500;
+        res.end('Admin page assets not found');
+      }
+      return;
+    }
+
+    // ────── API Key check (except /health and static page) ──────
     const apiKey = cfg.server.apiKey;
-    if (apiKey && !['/health'].includes(pathname)) {
+    if (apiKey && !PUBLIC_PATHS.has(pathname)) {
       const auth = req.headers.authorization || '';
-      const given = auth.startsWith('Bearer ') ? auth.slice(7) : url.searchParams.get('apiKey');
+      const given = auth.startsWith('Bearer ')
+        ? auth.slice(7)
+        : (req.headers['x-admin-key'] || url.searchParams.get('apiKey'));
       if (given !== apiKey) {
         res.statusCode = 401;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.end(JSON.stringify({ error: { message: 'Unauthorized', type: 'auth_error' } }));
         return;
       }
     }
+
+    // ────── Admin API ──────
+    if (admin && await admin.handle(req, res, url)) return;
 
     // ────── /health ──────
     if (req.method === 'GET' && pathname === '/health') {
@@ -54,47 +78,45 @@ export function createGateway(cfg, { accountsStore }) {
     }
 
     // ────── /v1/models ──────
+    // Aggregates models across all enabled accounts, deduped, plain model ids
+    // (no account prefix — gateway auto-rotates accounts on chat requests).
     if (req.method === 'GET' && pathname === '/v1/models') {
       const accounts = accountsStore.list().filter(a => a.enabled);
-      const rr = roundRobin(accounts);
-      const first = rr.next();
-      if (!first) {
-        res.statusCode = 200;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ object: 'list', data: [] }));
-        return;
-      }
-      try {
-        // ensure token fresh
-        let account = first;
-        if (!account.credentials?.accessToken) throw new Error('no token');
+      const seen = new Map();
+      for (const acc of accounts) {
         try {
-          const list = await listModels(account);
-          const data = list.map(m => ({
-            id: `${account.id}/${m.id}`,
-            object: 'model',
-            owned_by: account.edition,
-            name: m.name,
-            context_window: m.contextWindow,
-            supports_tool_call: m.supportsToolCall
-          }));
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ object: 'list', data }));
+          let account = acc;
+          if (!account.credentials?.accessToken) {
+            if (!account.credentials?.refreshToken) continue;
+            account = await accountsStore.refresh(account.id);
+          }
+          let list;
+          try {
+            list = await listModels(account);
+          } catch (e) {
+            if (!account.credentials?.refreshToken) throw e;
+            const refreshed = await accountsStore.refresh(account.id);
+            list = await listModels(refreshed);
+          }
+          for (const m of list) {
+            if (!seen.has(m.id)) {
+              seen.set(m.id, {
+                id: m.id,
+                object: 'model',
+                owned_by: m.family || 'workbuddy',
+                name: m.name,
+                context_window: m.contextWindow,
+                supports_tool_call: m.supportsToolCall
+              });
+            }
+          }
         } catch (e) {
-          // try refresh + retry once
-          const refreshed = await accountsStore.refresh(account.id);
-          const list = await listModels(refreshed);
-          const data = list.map(m => ({ id: `${account.id}/${m.id}`, object: 'model', owned_by: account.edition, name: m.name }));
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ object: 'list', data }));
+          logger.warn(`[models] ${acc.id} failed:`, e.message || e.code);
         }
-      } catch (e) {
-        logger.error('[models] failed:', e.message || e.code);
-        res.statusCode = 502;
-        res.end(JSON.stringify({ error: { message: e.message || 'Failed to fetch models', type: 'provider_error' } }));
       }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ object: 'list', data: [...seen.values()] }));
       return;
     }
 
@@ -123,12 +145,19 @@ export function createGateway(cfg, { accountsStore }) {
       }
 
       // Model may be "<account-id>/<workbuddy-model>" — pin that account first
-      // and strip the prefix before forwarding. Plain model ids go round-robin.
+      // and strip the prefix before forwarding. Plain model ids auto-rotate
+      // across accounts (round-robin starting point per request) with failover.
       const requestedModel = typeof body.model === 'string' ? body.model : '';
       const slash = requestedModel.indexOf('/');
       const pinned = slash > 0 ? allEnabled.find(a => a.id === requestedModel.slice(0, slash)) : null;
       if (pinned) body.model = requestedModel.slice(slash + 1);
-      const candidates = pinned ? [pinned, ...allEnabled.filter(a => a.id !== pinned.id)] : allEnabled;
+      let candidates;
+      if (pinned) {
+        candidates = [pinned, ...allEnabled.filter(a => a.id !== pinned.id)];
+      } else {
+        const start = rrCounter++ % allEnabled.length;
+        candidates = [...allEnabled.slice(start), ...allEnabled.slice(0, start)];
+      }
 
       // Try each account with failover on credit exhaustion / 429 / 401
       const used = new Set();
@@ -201,17 +230,32 @@ export function createGateway(cfg, { accountsStore }) {
 
         // OK — stream through
         res.statusCode = 200;
+        const SKIP_HEADERS = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection', 'keep-alive']);
         for (const [k, v] of upstreamRes.headers.entries()) {
-          res.setHeader(k, v);
+          if (!SKIP_HEADERS.has(k.toLowerCase())) res.setHeader(k, v);
         }
         if (upstreamRes.body) {
-          upstreamRes.body.pipe(res);
-          // wait for pipe to finish
-          await new Promise((resolve) => {
-            upstreamRes.body.on('end', resolve);
-            upstreamRes.body.on('error', resolve);
-            res.on('close', resolve);
+          const reader = upstreamRes.body.getReader();
+          let closed = false;
+          res.on('close', () => {
+            closed = true;
+            reader.cancel().catch(() => {});
           });
+          try {
+            while (!closed) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!res.write(value)) {
+                await new Promise(resolve => {
+                  res.once('drain', resolve);
+                  res.once('close', resolve);
+                });
+              }
+            }
+          } catch (e) {
+            logger.warn('[chat] stream interrupted:', e.message || e.code);
+          }
+          if (!res.writableEnded) res.end();
         } else {
           res.end();
         }

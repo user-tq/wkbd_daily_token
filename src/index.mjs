@@ -5,7 +5,9 @@ import { logger } from './logger.mjs';
 import { loadConfig } from './config.mjs';
 import { createScheduler } from './scheduler.mjs';
 import { createGateway } from './gateway.mjs';
+import { createAdmin } from './admin.mjs';
 import { refreshToken } from './workbuddy.mjs';
+import { configureClash } from './clash.mjs';
 
 // ────── Simple CLI ──────
 const args = process.argv.slice(2);
@@ -44,7 +46,8 @@ async function persistAccounts(accounts, cfg) {
         refreshToken: a.credentials.refreshToken,
         accessToken: a.credentials.accessToken,
         expiresAtMs: a.credentials.expiresAtMs,
-        proxyUrl: a.credentials.proxyUrl
+        proxyUrl: a.credentials.proxyUrl,
+        clashNode: a.credentials.clashNode
       }
     }));
     await writeFile(accountFile(cfg.dataDir), JSON.stringify(clean, null, 2) + '\n', { mode: 0o600 });
@@ -55,12 +58,15 @@ async function persistAccounts(accounts, cfg) {
 
 function createAccountsStore(cfg, initial) {
   let accounts = initial;
-  let persisting = false;
+  cfg.accounts = accounts;
+  let persistChain = Promise.resolve();
 
-  async function persist() {
-    if (persisting) return;
-    persisting = true;
-    try { await persistAccounts(accounts, cfg); } finally { persisting = false; }
+  function persist() {
+    const snapshot = accounts;
+    persistChain = persistChain
+      .then(() => persistAccounts(snapshot, cfg))
+      .catch(e => logger.warn('[store] persist failed:', e.message));
+    return persistChain;
   }
 
   return {
@@ -71,12 +77,14 @@ function createAccountsStore(cfg, initial) {
       if (idx < 0) throw new Error(`Account ${id} not found`);
       const updated = await refreshToken(accounts[idx]);
       accounts = accounts.map(a => a.id === id ? updated : a);
+      cfg.accounts = accounts;
       persist();
       logger.info(`[store] ${id} token refreshed`);
       return updated;
     },
     async markDead(id) {
       accounts = accounts.map(a => a.id === id ? { ...a, credentials: { ...a.credentials, accessToken: null } } : a);
+      cfg.accounts = accounts;
       persist();
       logger.warn(`[store] ${id} marked dead`);
     },
@@ -87,6 +95,13 @@ function createAccountsStore(cfg, initial) {
       } else {
         accounts = [...accounts, account];
       }
+      cfg.accounts = accounts;
+      persist();
+      return accounts;
+    },
+    async remove(id) {
+      accounts = accounts.filter(a => a.id !== id);
+      cfg.accounts = accounts;
       persist();
       return accounts;
     }
@@ -103,6 +118,7 @@ async function main() {
 
   // 1. Load config
   const cfg = await loadConfig(configPath);
+  configureClash(cfg.clash);
   logger.info(`[config] Loaded from ${cfg.path}`);
   logger.info(`[config] Data dir: ${cfg.dataDir}`);
 
@@ -147,25 +163,41 @@ async function main() {
     return;
   }
 
-  // 5. Gateway
-  const gateway = createGateway(cfg, { accountsStore: store });
+  // 5. Admin API + Gateway
+  let scheduler;
+  const onAccountCheckin = async (accountId, event) => {
+    admin.recordSchedulerEvent(accountId, event);
+    if (event.type === 'refreshed' && event.account) {
+      await store.upsert(event.account);
+    }
+    // log other events but don't persist
+  };
+
+  function restartScheduler(startup = false) {
+    if (scheduler) {
+      scheduler.stop();
+      scheduler = null;
+    }
+    if (!noScheduler && cfg.scheduler.enabled) {
+      scheduler = createScheduler(cfg, { onAccountCheckin, startup });
+      scheduler.start();
+    } else {
+      logger.info('[scheduler] disabled');
+    }
+  }
+
+  const admin = createAdmin({
+    cfg,
+    store,
+    getScheduler: () => scheduler,
+    restartScheduler
+  });
+
+  const gateway = createGateway(cfg, { accountsStore: store, admin });
   gateway.start();
 
   // 6. Scheduler
-  let scheduler;
-  if (!noScheduler && cfg.scheduler.enabled) {
-    scheduler = createScheduler(cfg, {
-      onAccountCheckin: async (accountId, event) => {
-        if (event.type === 'refreshed' && event.account) {
-          await store.upsert(event.account);
-        }
-        // log other events but don't persist
-      }
-    });
-    scheduler.start();
-  } else {
-    logger.info('[scheduler] disabled');
-  }
+  restartScheduler(true);
 
   // 7. Graceful shutdown
   const shutdown = async (sig) => {
@@ -181,14 +213,15 @@ async function main() {
   // 8. Print help hints
   logger.info('');
   logger.info('Commands:');
-  logger.info('  http://localhost:<port>/health           — health check');
-  logger.info('  GET  http://localhost:<port>/v1/models   — list models (uses first account)');
+  logger.info(`  http://localhost:${cfg.server.port}/                  — 管理页面（推荐，小白友好）`);
+  logger.info(`  http://localhost:${cfg.server.port}/health           — health check`);
+  logger.info('  GET  http://localhost:<port>/v1/models   — list available models (all accounts)');
   logger.info('  POST http://localhost:<port>/v1/chat/completions — chat, auto-rotates accounts');
   logger.info('');
   logger.info('OpenCode / any OpenAI-compatible client:');
   logger.info(`  Base URL : http://${cfg.server.host}:${cfg.server.port}/v1`);
   logger.info(`  API Key  : ${cfg.server.apiKey || '(none, add server.apiKey to config)'}`);
-  logger.info(`  Model    : <account-id>/<model-id>  or  any string (uses first available)`);
+  logger.info(`  Model    : <model-id> (auto-rotates accounts)  or  <account-id>/<model-id> to pin`);
 }
 
 main().catch(e => {

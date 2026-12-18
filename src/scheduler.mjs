@@ -23,7 +23,7 @@ function scheduledTime(h, m, jitterMinutes) {
   return { dayOffset, h: Math.floor(totalMin / 60), m: totalMin % 60 };
 }
 
-export function createScheduler(cfg, { onAccountCheckin }) {
+export function createScheduler(cfg, { onAccountCheckin, startup = true }) {
   const tz = cfg.scheduler.timezone || 'Asia/Shanghai';
   const state = new Map(); // accountId -> { lastDay, pendingNext, scheduled }
   let stopped = false;
@@ -140,7 +140,7 @@ export function createScheduler(cfg, { onAccountCheckin }) {
     stopped = false;
     logger.info(`[scheduler] Starting (tz=${tz}, ${cfg.accounts.filter(a => a.enabled && a.checkin?.enabled).length} accounts)`);
     scheduleTick();
-    if (cfg.scheduler.startupCheckin) {
+    if (startup && cfg.scheduler.startupCheckin) {
       logger.info('[scheduler] Running startup check-in for all accounts…');
       startupCheckin();
     }

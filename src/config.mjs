@@ -25,6 +25,14 @@ const DEFAULTS = {
     startupCheckin: true     // check all on startup
   },
   dataDir: null,            // default: <config-dir>/data
+  clash: {
+    enabled: false,
+    subscriptionUrl: '',
+    controllerUrl: '',
+    controllerSecret: '',
+    groupName: '',
+    proxyUrl: ''
+  },
   accounts: [],             // see example.config.json
   routes: [{
     id: 'default',
@@ -32,6 +40,34 @@ const DEFAULTS = {
     // no per-route models — we auto-discover from WorkBuddy /v3/config
   }]
 };
+
+export function normalizeAccount(a = {}, idx = 0, schedulerDefaults = DEFAULTS.scheduler) {
+  const edition = ['global', 'intl', 'ai'].includes(a.edition || a.variant) ? 'ai' : (a.edition || 'cn');
+  const domain = edition === 'ai'
+    ? (a.domain || 'www.workbuddy.ai')
+    : (a.domain || 'www.workbuddy.cn');
+  return {
+    id: a.id || `account-${idx}`,
+    label: a.label || a.id || `Account ${idx+1}`,
+    edition,
+    domain,
+    enabled: a.enabled !== false,
+    principal: a.principal || a.uid || null,
+    credentials: {
+      refreshToken: a.refreshToken || a.credentials?.refreshToken || null,
+      accessToken: a.accessToken || a.credentials?.accessToken || null,
+      proxyUrl: a.proxyUrl || a.credentials?.proxyUrl || null,
+      clashNode: a.clashNode || a.credentials?.clashNode || null,
+      expiresAtMs: a.expiresAtMs || a.credentials?.expiresAtMs || null
+    },
+    checkin: {
+      enabled: a.checkin?.enabled !== false,
+      hour: a.checkin?.hour ?? schedulerDefaults.defaultHour,
+      minute: a.checkin?.minute ?? schedulerDefaults.defaultMinute,
+      jitterMinutes: a.checkin?.jitterMinutes ?? schedulerDefaults.jitterMinutes
+    }
+  };
+}
 
 export async function loadConfig(path) {
   if (!path) {
@@ -69,42 +105,49 @@ export async function loadConfig(path) {
     server: { ...DEFAULTS.server, ...(raw.server || {}) },
     scheduler: { ...DEFAULTS.scheduler, ...(raw.scheduler || {}) },
     dataDir: raw.dataDir ? expandPath(raw.dataDir, dirname(full)) : expandPath('~/.wkbd/data'),
+    clash: { ...DEFAULTS.clash, ...(raw.clash || {}) },
     accounts: raw.accounts || [],
     routes: raw.routes || DEFAULTS.routes,
     path: full
   };
 
   // normalize accounts
-  cfg.accounts = cfg.accounts.map((a, idx) => {
-    const edition = ['global', 'intl', 'ai'].includes(a.edition || a.variant) ? 'ai' : (a.edition || 'cn');
-    const domain = edition === 'ai'
-      ? (a.domain || 'www.workbuddy.ai')
-      : (a.domain || 'www.workbuddy.cn');
-    return {
-      id: a.id || `account-${idx}`,
-      label: a.label || a.id || `Account ${idx+1}`,
-      edition,
-      domain,
-      enabled: a.enabled !== false,
-      principal: a.principal || a.uid || null,
-      credentials: {
-        refreshToken: a.refreshToken || a.credentials?.refreshToken || null,
-        accessToken: a.accessToken || a.credentials?.accessToken || null,
-        proxyUrl: a.proxyUrl || a.credentials?.proxyUrl || null,
-        expiresAtMs: a.expiresAtMs || a.credentials?.expiresAtMs || null
-      },
-      checkin: {
-        enabled: a.checkin?.enabled !== false,
-        hour: a.checkin?.hour ?? cfg.scheduler.defaultHour,
-        minute: a.checkin?.minute ?? cfg.scheduler.defaultMinute,
-        jitterMinutes: a.checkin?.jitterMinutes ?? cfg.scheduler.jitterMinutes
-      }
-    };
-  });
+  cfg.accounts = cfg.accounts.map((a, idx) => normalizeAccount(a, idx, cfg.scheduler));
 
   if (cfg.dataDir) await mkdir(cfg.dataDir, { recursive: true, mode: 0o700 });
 
   return cfg;
+}
+
+export async function saveConfig(cfg) {
+  const raw = {
+    server: {
+      host: cfg.server.host,
+      port: cfg.server.port,
+      apiKey: cfg.server.apiKey || null,
+      adminToken: cfg.server.adminToken || null
+    },
+    scheduler: { ...cfg.scheduler },
+    dataDir: cfg.dataDir,
+    clash: { ...DEFAULTS.clash, ...(cfg.clash || {}) },
+    accounts: cfg.accounts.map(a => ({
+      id: a.id,
+      label: a.label,
+      edition: a.edition,
+      domain: a.domain,
+      enabled: a.enabled !== false,
+      principal: a.principal || '',
+      refreshToken: a.credentials?.refreshToken || '',
+      accessToken: a.credentials?.accessToken || '',
+      expiresAtMs: a.credentials?.expiresAtMs || null,
+      proxyUrl: a.credentials?.proxyUrl || null,
+      clashNode: a.credentials?.clashNode || null,
+      checkin: { ...a.checkin }
+    })),
+    routes: cfg.routes || DEFAULTS.routes
+  };
+  await mkdir(dirname(cfg.path), { recursive: true });
+  await writeFile(cfg.path, JSON.stringify(raw, null, 2) + '\n');
 }
 
 export async function saveAccount(cfg, account) {

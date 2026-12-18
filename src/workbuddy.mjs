@@ -3,8 +3,9 @@
 // Depends ONLY on Node built-ins (fetch, node:crypto, node:timers/promises).
 
 // ProxyAgent from undici — for per-account proxyUrl support (static import, undici is tiny and commonly bundled)
-import { ProxyAgent } from 'undici';
+import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import { randomUUID } from 'node:crypto';
+import { acquireClashNode } from './clash.mjs';
 
 // ────────────────────────────────────────────────────────────────────────────
 // Domain helpers
@@ -45,14 +46,20 @@ function getDispatcher(proxyUrl) {
 // HTTP request helper
 // ────────────────────────────────────────────────────────────────────────────
 async function request(url, { method = 'GET', headers = {}, body, account, timeoutMs = 30000, signal } = {}) {
-  const dispatcher = account?.credentials?.proxyUrl
-    ? getDispatcher(account.credentials.proxyUrl)
-    : undefined;
+  const lease = await acquireClashNode(account);
+  let tempAgent;
+  let dispatcher;
+  if (lease) {
+    tempAgent = new ProxyAgent(lease.proxyUrl);
+    dispatcher = tempAgent;
+  } else if (account?.credentials?.proxyUrl) {
+    dispatcher = getDispatcher(account.credentials.proxyUrl);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const finalSignal = signal ? new AbortSignal.any([signal, controller.signal]) : controller.signal;
   try {
-    const res = await fetch(url, {
+    const res = await undiciFetch(url, {
       method,
       headers,
       body,
@@ -63,6 +70,8 @@ async function request(url, { method = 'GET', headers = {}, body, account, timeo
     return res;
   } finally {
     clearTimeout(timer);
+    lease?.release();
+    if (tempAgent) tempAgent.close().catch(() => {});
   }
 }
 
@@ -143,14 +152,22 @@ export async function refreshToken(account) {
 // ────────────────────────────────────────────────────────────────────────────
 export async function checkinStatus(account) {
   const ep = endpoints(account);
-  const res = await request(`${ep.billing}/v2/billing/meter/checkin-activity-status`, {
-    method: 'POST',
-    headers: authHeaders(account),
-    body: '{}',
-    account,
-    timeoutMs: 20000
-  });
-  const data = await res.json().catch(() => ({ code: res.status, message: 'invalid JSON' }));
+  const paths = ep.global
+    ? ['/billing/meter/checkin-activity-status', '/v2/billing/meter/checkin-activity-status']
+    : ['/v2/billing/meter/checkin-activity-status'];
+  let res, data;
+  for (const p of paths) {
+    res = await request(`${ep.billing}${p}`, {
+      method: 'POST',
+      headers: authHeaders(account),
+      body: '{}',
+      account,
+      timeoutMs: 20000
+    });
+    data = await res.json().catch(() => ({ code: res.status, message: 'invalid JSON' }));
+    if (res.ok && [0, 200].includes(data.code)) break;
+    if (res.status === 401 || res.status === 403) break;
+  }
   if (!res.ok || ![0, 200].includes(data.code)) {
     throw { code: 'CHECKIN_STATUS_FAILED', message: data.message || data.msg || 'Unknown', status: res.status, upstreamCode: data.code };
   }
@@ -177,16 +194,24 @@ export async function claimDailyCheckin(account) {
   if (status && status.todayCheckedIn) return { already: true, credit: status.todayCredit };
   if (status && !status.active) return { notAvailable: true };
 
-  const res = await request(`${ep.billing}/v2/billing/meter/daily-checkin`, {
-    method: 'POST',
-    headers: authHeaders(account),
-    body: '{}',
-    account,
-    timeoutMs: 20000
-  });
-  const data = await res.json().catch(() => ({ code: res.status, message: 'invalid JSON' }));
-  // 10001 = already checked in (server-side idempotent)
-  if (data.code === 10001) return { already: true };
+  const paths = ep.global
+    ? ['/v2/billing/meter/daily-checkin', '/billing/meter/daily-checkin']
+    : ['/v2/billing/meter/daily-checkin'];
+  let res, data;
+  for (const p of paths) {
+    res = await request(`${ep.billing}${p}`, {
+      method: 'POST',
+      headers: authHeaders(account),
+      body: '{}',
+      account,
+      timeoutMs: 20000
+    });
+    data = await res.json().catch(() => ({ code: res.status, message: 'invalid JSON' }));
+    // 10001 = already checked in (server-side idempotent)
+    if (data.code === 10001) return { already: true };
+    if (res.ok && [0, 200].includes(data.code)) break;
+    if (res.status === 401 || res.status === 403) break;
+  }
   if (!res.ok || ![0, 200].includes(data.code)) {
     throw { code: 'CHECKIN_FAILED', message: data.message || data.msg || 'Unknown', status: res.status, upstreamCode: data.code };
   }
@@ -198,20 +223,28 @@ export async function claimDailyCheckin(account) {
 // ────────────────────────────────────────────────────────────────────────────
 export async function getUserCredits(account) {
   const ep = endpoints(account);
-  const res = await request(`${ep.billing}/v2/billing/meter/get-user-resource`, {
-    method: 'POST',
-    headers: authHeaders(account),
-    body: JSON.stringify({
-      PageNumber: 1, PageSize: 100,
-      ProductCode: 'p_tcaca',
-      Status: [0, 3],
-      PackageEndTimeRangeBegin: new Date(Date.now() - new Date().getTimezoneOffset()*60000).toISOString().slice(0, 19).replace('T', ' '),
-      PackageEndTimeRangeEnd: '2126-01-01 00:00:00'
-    }),
-    account,
-    timeoutMs: 20000
-  });
-  const data = await res.json().catch(() => ({ code: res.status, message: 'invalid JSON' }));
+  const paths = ep.global
+    ? ['/billing/meter/get-user-resource', '/v2/billing/meter/get-user-resource']
+    : ['/v2/billing/meter/get-user-resource'];
+  let res, data;
+  for (const p of paths) {
+    res = await request(`${ep.billing}${p}`, {
+      method: 'POST',
+      headers: authHeaders(account),
+      body: JSON.stringify({
+        PageNumber: 1, PageSize: 100,
+        ProductCode: 'p_tcaca',
+        Status: [0, 3],
+        PackageEndTimeRangeBegin: new Date(Date.now() - new Date().getTimezoneOffset()*60000).toISOString().slice(0, 19).replace('T', ' '),
+        PackageEndTimeRangeEnd: '2126-01-01 00:00:00'
+      }),
+      account,
+      timeoutMs: 20000
+    });
+    data = await res.json().catch(() => ({ code: res.status, message: 'invalid JSON' }));
+    if (res.ok && [0, 200].includes(data.code)) break;
+    if (res.status === 401 || res.status === 403) break;
+  }
   if (!res.ok || ![0, 200].includes(data.code)) {
     throw { code: 'BALANCE_FAILED', message: data.message || data.msg || 'Unknown', status: res.status, upstreamCode: data.code };
   }
@@ -221,6 +254,14 @@ export async function getUserCredits(account) {
     capacity: Number(a.CapacityRemain || 0),
     monthly: a.CapacityType === 4
   }));
+  // Some international responses expose packages directly (Packages list)
+  if (!packages.length && Array.isArray(data.data?.Packages)) {
+    for (const pkg of data.data.Packages) {
+      if (!pkg || typeof pkg !== 'object') continue;
+      const value = Number(pkg.CycleRemainCapacityPrecise ?? pkg.CycleRemainCapacity ?? 0);
+      packages.push({ name: pkg.PackageName || '', capacity: Number.isFinite(value) ? value : 0, monthly: false });
+    }
+  }
   const total = packages.reduce((s, p) => s + p.capacity, 0);
   return { total, packages };
 }
@@ -230,29 +271,72 @@ export async function getUserCredits(account) {
 // ────────────────────────────────────────────────────────────────────────────
 export async function listModels(account) {
   const ep = endpoints(account);
-  // International uses /v3/config, domestic uses /v2/enterprises/personal/models
-  const path = ep.global ? '/v3/config' : '/v2/enterprises/personal/models';
-  const res = await request(`${ep.chat}${path}`, {
-    method: 'POST',
-    headers: authHeaders(account),
-    body: '{}',
-    account,
-    timeoutMs: 20000
-  });
-  const data = await res.json().catch(() => ({ code: res.status, message: 'invalid JSON' }));
-  if (!res.ok || ![0, 200].includes(data.code)) return [];
-  const raw = data.data || {};
-  const list = ep.global
-    ? (raw.models || [])
-    : (raw.Models || raw.models || []);
-  return list.map(m => ({
-    id: m.model || m.name || m.id,
-    name: m.displayName || m.name || m.model,
-    family: m.family || '',
-    contextWindow: Number(m.contextWindow || m.context_window || 0),
-    supportsToolCall: m.supportsToolCall === true || m.supports_tool_call === true,
-    supportsImages: m.supportsImages === true || m.supports_images === true
-  })).filter(m => m.id);
+  const baseHeaders = authHeaders(account);
+  // /v3/config enforces a three-part CLI UA; the enterprise catalog endpoint takes the normal headers.
+  const cliHeaders = {
+    ...baseHeaders,
+    'User-Agent': ep.global ? 'WorkBuddy/5.5.2 WorkBuddy AI/5.5.2 CLI/2.137.1' : 'WorkBuddy/2.63.2 WorkBuddy/2.63.2 CLI/2.63.2'
+  };
+  const probes = ep.global
+    ? [
+        { path: '/v3/config', headers: cliHeaders },
+        { path: '/console/enterprises/personal/models', headers: baseHeaders },
+        { path: '/v2/enterprises/personal/models', headers: baseHeaders }
+      ]
+    : [
+        { path: '/console/enterprises/personal/models', headers: baseHeaders },
+        { path: '/v2/enterprises/personal/models', headers: baseHeaders },
+        { path: '/v3/config', headers: cliHeaders }
+      ];
+
+  const parsePayload = (data) => {
+    // Narrow shape: plain array of model names
+    if (Array.isArray(data)) {
+      return data.map(id => ({ id: String(id).trim() })).filter(m => m.id);
+    }
+    if (!data || typeof data !== 'object' || !Array.isArray(data.models)) return [];
+    // CN enterprise endpoint restricts to the `cli` agent's whitelist
+    let cliIds = null;
+    if (!ep.global && Array.isArray(data.agents)) {
+      const cli = data.agents.find(a => a && a.name === 'cli');
+      if (cli && Array.isArray(cli.models)) cliIds = new Set(cli.models.map(String));
+    }
+    return data.models
+      .filter(m => m && m.id && !m.disabled)
+      .filter(m => !cliIds || cliIds.has(String(m.id)))
+      .map(m => ({
+        id: String(m.id),
+        name: m.name || String(m.id),
+        family: m.vendor || '',
+        contextWindow: Number(m.maxInputTokens || 0),
+        maxOutputTokens: Number(m.maxOutputTokens || 0),
+        supportsToolCall: m.supportsToolCall === true,
+        supportsImages: m.supportsImages === true,
+        description: m.descriptionZh || m.descriptionEn || ''
+      }));
+  };
+
+  const merged = new Map();
+  for (const probe of probes) {
+    try {
+      const res = await request(`${ep.chat}${probe.path}`, {
+        method: 'GET',
+        headers: probe.headers,
+        account,
+        timeoutMs: 20000
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || ![0, 200].includes(data.code)) continue;
+      const list = parsePayload(data.data);
+      for (const m of list) {
+        if (!merged.has(m.id)) merged.set(m.id, m);
+        else if (!merged.get(m.id).name && m.name) merged.get(m.id).name = m.name;
+      }
+    } catch {
+      // try next endpoint
+    }
+  }
+  return [...merged.values()];
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -289,14 +373,20 @@ export function prepareChatBody(body) {
 export async function chatCompletions(account, rawBody, { signal, timeoutMs = 300000 } = {}) {
   const ep = endpoints(account);
   const bodyStr = typeof rawBody === 'string' ? rawBody : prepareChatBody(rawBody);
+  const lease = await acquireClashNode(account);
+  let tempAgent;
+  let dispatcher;
+  if (lease) {
+    tempAgent = new ProxyAgent(lease.proxyUrl);
+    dispatcher = tempAgent;
+  } else if (account.credentials?.proxyUrl) {
+    dispatcher = getDispatcher(account.credentials.proxyUrl);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const finalSignal = signal ? new AbortSignal.any([signal, controller.signal]) : controller.signal;
   try {
-    const dispatcher = account.credentials?.proxyUrl
-      ? getDispatcher(account.credentials.proxyUrl)
-      : undefined;
-    const res = await fetch(`${ep.chat}/v2/chat/completions`, {
+    const res = await undiciFetch(`${ep.chat}/v2/chat/completions`, {
       method: 'POST',
       headers: authHeaders(account),
       body: bodyStr,
@@ -307,7 +397,111 @@ export async function chatCompletions(account, rawBody, { signal, timeoutMs = 30
     return res; // caller handles streaming
   } finally {
     clearTimeout(timer);
+    lease?.release();
+    if (tempAgent) tempAgent.close().catch(() => {});
   }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 7. DEVICE AUTHORIZATION LOGIN (OAuth) — official login flow, no password API
+// ────────────────────────────────────────────────────────────────────────────
+function anonHeaders(ep) {
+  return {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    'User-Agent': ep.global ? 'WorkBuddy/5.5.2' : 'CLI/2.63.2 CodeBuddy/2.63.2',
+    'X-Domain': ep.domain,
+    'X-Product': ep.global ? 'WorkBuddy AI' : 'SaaS',
+    'X-No-Authorization': 'true',
+    'X-No-User-Id': 'true'
+  };
+}
+
+export function decodeJwtSub(token) {
+  try {
+    const part = String(token).split('.')[1];
+    if (!part) return '';
+    const payload = JSON.parse(Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+    return payload.sub ? String(payload.sub) : '';
+  } catch {
+    return '';
+  }
+}
+
+export async function startDeviceLogin({ edition = 'ai', domain, proxyUrl, clashNode } = {}) {
+  const acct = {
+    edition,
+    domain: domain || (edition === 'ai' ? 'www.workbuddy.ai' : 'www.workbuddy.cn'),
+    credentials: { proxyUrl: proxyUrl || null, clashNode: clashNode || null }
+  };
+  const ep = endpoints(acct);
+  const platform = edition === 'ai' ? 'workbuddy-ai' : 'CLI';
+  const res = await request(`${ep.billing}/v2/plugin/auth/state?platform=${platform}`, {
+    method: 'POST',
+    headers: anonHeaders(ep),
+    body: '{}',
+    account: acct,
+    timeoutMs: 20000
+  });
+  const data = await res.json().catch(() => ({ code: res.status, message: 'invalid JSON' }));
+  const r = data.data || {};
+  if (!res.ok || ![0, 200].includes(data.code) || !r.state || !r.authUrl) {
+    throw { code: 'LOGIN_START_FAILED', message: data.message || data.msg || `登录服务返回异常 (HTTP ${res.status})`, status: res.status, upstreamCode: data.code };
+  }
+  return { state: r.state, authUrl: r.authUrl, edition, domain: ep.domain };
+}
+
+export async function pollDeviceLogin({ state, edition = 'ai', domain, proxyUrl, clashNode } = {}) {
+  const acct = {
+    edition,
+    domain: domain || (edition === 'ai' ? 'www.workbuddy.ai' : 'www.workbuddy.cn'),
+    credentials: { proxyUrl: proxyUrl || null, clashNode: clashNode || null }
+  };
+  const ep = endpoints(acct);
+  const res = await request(`${ep.billing}/v2/plugin/auth/token?state=${encodeURIComponent(state)}`, {
+    method: 'GET',
+    headers: anonHeaders(ep),
+    account: acct,
+    timeoutMs: 20000
+  });
+  const data = await res.json().catch(() => ({ code: res.status, message: 'invalid JSON' }));
+  const r = data.data || {};
+  const accessToken = r.accessToken || r.access_token;
+  if (accessToken) {
+    const refreshToken = r.refreshToken || r.refresh_token || '';
+    let expiresAtMs = null;
+    if (r.expiresAtMs) expiresAtMs = Number(r.expiresAtMs);
+    else if (r.expiresAt) {
+      const n = Number(r.expiresAt);
+      expiresAtMs = n < 1e11 ? n * 1000 : n;
+    } else if (r.expiresIn) expiresAtMs = Date.now() + Number(r.expiresIn) * 1000;
+
+    let uid = decodeJwtSub(accessToken);
+    let nickname = '';
+    try {
+      const acctHeaders = {
+        ...anonHeaders(ep),
+        Authorization: `Bearer ${accessToken}`,
+        'X-User-Id': uid || ''
+      };
+      delete acctHeaders['X-No-Authorization'];
+      const ares = await request(`${ep.billing}/v2/plugin/login/account?state=${encodeURIComponent(state)}`, {
+        method: 'GET',
+        headers: acctHeaders,
+        account: acct,
+        timeoutMs: 15000
+      });
+      const ad = await ares.json().catch(() => ({}));
+      const info = ad.data || {};
+      if (info.uid) uid = String(info.uid);
+      nickname = info.nickname || info.name || info.email || info.userName || '';
+    } catch {}
+    return { status: 'ready', accessToken, refreshToken, expiresAtMs, uid, nickname, domain: r.domain || ep.domain };
+  }
+  if (data.code === 11217 || data.code === 0 || data.code === 200) return { status: 'waiting' };
+  const msg = String(data.message || data.msg || '');
+  if (/expire|invalid.?state|超时|过期/i.test(msg)) return { status: 'expired', message: msg };
+  throw { code: 'LOGIN_POLL_FAILED', message: msg || `授权查询失败 (HTTP ${res.status})`, status: res.status, upstreamCode: data.code };
 }
 
 // ────────────────────────────────────────────────────────────────────────────

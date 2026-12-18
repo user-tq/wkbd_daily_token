@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WorkBuddy 每日签到管理台</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <!-- 解锁 / API Key -->
+  <div id="lockScreen" class="lock hidden">
+    <div class="lock-card">
+      <div class="brand-mark">W</div>
+      <h1>WorkBuddy 每日签到管理台</h1>
+      <p class="muted">请输入管理密钥（配置文件中的 <code>server.apiKey</code>）以进入管理页面。</p>
+      <input id="lockKey" type="password" placeholder="管理密钥 / API Key" autocomplete="off">
+      <button id="lockBtn" class="btn primary block">解锁管理台</button>
+      <p id="lockError" class="error-text hidden"></p>
+      <p class="hint">密钥保存在本机配置文件的 <code>server.apiKey</code> 字段中；解锁后浏览器会记住它。</p>
+    </div>
+  </div>
+
+  <div id="app" class="hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-mark small">W</div>
+          <div>
+            <div class="brand-title">WorkBuddy 每日签到管理台</div>
+            <div class="brand-sub">授权登录 · 自动签到 · 多账号管理</div>
+          </div>
+        </div>
+        <div class="top-status">
+          <span class="pill ok" id="serverPill"><i class="dot"></i>服务运行中</span>
+          <span class="pill" id="schedPill">自动签到：--</span>
+          <button class="btn ghost small" id="refreshBtn">刷新</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="banner" class="banner hidden"></div>
+
+      <nav class="tabs">
+        <button class="tab active" data-tab="accounts">账号与签到</button>
+        <button class="tab" data-tab="scheduler">自动签到</button>
+        <button class="tab" data-tab="clash">Clash 节点</button>
+        <button class="tab" data-tab="server">服务设置</button>
+      </nav>
+
+      <!-- ========== 账号与签到 ========== -->
+      <section id="tab-accounts" class="tab-panel">
+        <div class="card hero">
+          <div class="hero-head">
+            <div>
+              <h2>一键授权登录 WorkBuddy</h2>
+              <p class="muted">
+                WorkBuddy 国际版没有「账号密码」登录接口，官方采用 <b>Google / GitHub / X</b> 授权登录。
+                点击下方按钮后，在打开的官方页面完成登录即可 —— 本页面会自动绑定账号并<b>立即签到</b>，无需手动复制任何 Token。
+              </p>
+            </div>
+          </div>
+          <div class="login-controls">
+            <label class="field">
+              <span>选择版本</span>
+              <select id="loginEdition">
+                <option value="ai" selected>国际版（workbuddy.ai）</option>
+                <option value="cn">国内版（workbuddy.cn）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>备注名（可选）</span>
+              <input id="loginLabel" type="text" maxlength="60" placeholder="例如：我的国际版账号">
+            </label>
+            <button id="loginBtn" class="btn primary">开始授权登录</button>
+          </div>
+          <details class="advanced">
+            <summary>高级选项（一般不用填）</summary>
+            <div class="form-grid">
+              <label class="field">
+                <span>代理地址（可选，仅此账号生效）</span>
+                <input id="loginProxy" type="text" placeholder="例如 http://127.0.0.1:7890">
+              </label>
+              <label class="field">
+                <span>Clash 节点（可选，需先在「Clash 节点」页启用）</span>
+                <select id="loginClashNode">
+                  <option value="">不使用（直连 / 自定义代理）</option>
+                </select>
+              </label>
+            </div>
+          </details>
+
+          <div id="loginPanel" class="login-panel hidden">
+            <div class="spinner"></div>
+            <div class="login-panel-body">
+              <div class="login-panel-title">等待你在浏览器中完成授权…</div>
+              <div class="muted small">授权完成后本页面会自动继续，不需要手动刷新。</div>
+              <div class="login-panel-actions">
+                <a id="loginLink" class="btn small" href="#" target="_blank" rel="noopener noreferrer">重新打开授权页面</a>
+                <button id="loginCancelBtn" class="btn ghost small">取消</button>
+              </div>
+            </div>
+          </div>
+          <div id="loginResult" class="login-result hidden"></div>
+        </div>
+
+        <div class="section-head">
+          <h2>我的账号 <span id="accountCount" class="count">0</span></h2>
+          <div class="section-actions">
+            <button id="checkinAllBtn" class="btn primary-soft">全部立即签到</button>
+            <button id="exportShareBtn" class="btn ghost">导出 refreshToken</button>
+            <button id="importShareBtn" class="btn ghost">导入 refreshToken</button>
+            <button id="addAccountBtn" class="btn ghost">手动添加账号</button>
+          </div>
+        </div>
+
+        <div id="emptyAccounts" class="card empty hidden">
+          <div class="empty-icon">＋</div>
+          <h3>还没有添加账号</h3>
+          <p class="muted">点击上方的「开始授权登录」，用 Google / GitHub / X 登录一次即可自动添加并签到。</p>
+        </div>
+
+        <div id="accountList" class="account-list"></div>
+      </section>
+
+      <!-- ========== 自动签到 ========== -->
+      <section id="tab-scheduler" class="tab-panel hidden">
+        <div class="card">
+          <h2>自动签到设置</h2>
+          <p class="muted">服务每天会在设定时间自动为所有已启用账号签到；当天已签到会自动跳过，失败会按间隔重试。</p>
+          <div class="form-grid">
+            <label class="field switch-field span-2">
+              <span>开启自动签到</span>
+              <input id="schedEnabled" type="checkbox" class="switch">
+            </label>
+            <label class="field">
+              <span>默认签到时间（小时）</span>
+              <input id="schedHour" type="number" min="0" max="23" step="1">
+            </label>
+            <label class="field">
+              <span>默认签到时间（分钟）</span>
+              <input id="schedMinute" type="number" min="0" max="59" step="1">
+            </label>
+            <label class="field">
+              <span>随机浮动（± 分钟）</span>
+              <input id="schedJitter" type="number" min="0" max="180" step="1">
+              <small class="muted">例如填 30，会在设定时间前后 30 分钟内随机执行</small>
+            </label>
+            <label class="field">
+              <span>时区</span>
+              <select id="schedTimezone">
+                <option value="Asia/Shanghai">Asia/Shanghai（北京时间）</option>
+                <option value="Asia/Tokyo">Asia/Tokyo（东京）</option>
+                <option value="Asia/Singapore">Asia/Singapore（新加坡）</option>
+                <option value="Europe/London">Europe/London（伦敦）</option>
+                <option value="America/New_York">America/New_York（纽约）</option>
+                <option value="UTC">UTC</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>失败重试间隔（分钟）</span>
+              <input id="schedRetry" type="number" min="1" max="1440" step="1">
+            </label>
+            <label class="field switch-field span-2">
+              <span>启动服务时立即检查一轮签到</span>
+              <input id="schedStartup" type="checkbox" class="switch">
+            </label>
+          </div>
+          <div class="form-actions">
+            <button id="saveSchedulerBtn" class="btn primary">保存自动签到设置</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== Clash 节点 ========== -->
+      <section id="tab-clash" class="tab-panel hidden">
+        <div class="card">
+          <h2>Clash 节点轮换（可选）</h2>
+          <p class="muted">
+            填写 Clash 订阅链接或本机 Clash 控制接口后，可以给不同账号绑定不同出口节点：本服务会在每次请求前自动把 Clash 代理分组切到该账号绑定的节点，
+            降低多个账号共用同一 IP 被封的风险。需要在 Clash 客户端里开启 <b>外部控制（External Controller）</b> 并保持 Clash 运行。
+          </p>
+          <div class="form-grid">
+            <label class="field switch-field span-2">
+              <span>启用 Clash 节点切换（关闭时所有账号忽略绑定的节点）</span>
+              <input id="clashEnabled" type="checkbox" class="switch">
+            </label>
+            <label class="field span-2">
+              <span>Clash 订阅地址（用于读取节点列表）</span>
+              <input id="clashSubUrl" type="text" autocomplete="off" placeholder="https://example.com/sub?token=...">
+              <small class="muted">控制接口连不上时会用订阅地址解析节点名称用于选择；订阅只保存在本机配置文件里。</small>
+            </label>
+            <label class="field">
+              <span>控制接口地址（留空自动探测）</span>
+              <input id="clashControllerUrl" type="text" autocomplete="off" placeholder="http://127.0.0.1:9097">
+            </label>
+            <label class="field">
+              <span>控制接口密钥 secret（没有就留空）</span>
+              <input id="clashSecret" type="text" autocomplete="off" placeholder="Clash external-controller-secret">
+            </label>
+            <label class="field">
+              <span>代理分组名（留空自动选择节点最多的分组）</span>
+              <input id="clashGroup" type="text" placeholder="例如：阿达西">
+            </label>
+            <label class="field">
+              <span>本机混合代理地址（可选）</span>
+              <input id="clashProxyUrl" type="text" placeholder="留空自动读取 Clash 的 mixed-port，如 http://127.0.0.1:17897">
+            </label>
+          </div>
+          <div class="form-actions">
+            <button id="refreshClashBtn" class="btn ghost">检测 / 刷新节点</button>
+            <button id="saveClashBtn" class="btn primary">保存 Clash 设置</button>
+          </div>
+          <div id="clashStatus" class="clash-status muted">正在检测 Clash…</div>
+          <div id="clashNodeList" class="clash-nodes"></div>
+        </div>
+        <div class="card">
+          <h2>如何给账号分配节点</h2>
+          <p class="muted">
+            在上面检测到节点后，到「账号与签到」里点账号的「编辑」（或授权登录时的「高级选项」），在「Clash 节点」下拉里选一个节点保存即可。
+            每个账号建议绑定不同节点；没有绑定节点的账号保持直连或使用它自己的代理地址，不受影响。
+          </p>
+          <p class="muted small">
+            注意：Clash 的选择器是全局的，本服务在请求前切换节点时，本机其他走 Clash 的流量也会短暂走该节点；本服务会串行切换并在拿到响应后立即释放，尽量缩短影响。
+          </p>
+        </div>
+      </section>
+
+      <!-- ========== 服务设置 ========== -->
+      <section id="tab-server" class="tab-panel hidden">
+        <div class="card">
+          <h2>服务设置</h2>
+          <p class="muted">修改监听地址、端口、管理密钥或数据目录。监听地址 / 端口 / 数据目录修改后需重启服务生效。</p>
+          <div class="form-grid">
+            <label class="field">
+              <span>监听地址</span>
+              <select id="srvHost">
+                <option value="127.0.0.1">127.0.0.1（仅本机访问，推荐）</option>
+                <option value="0.0.0.0">0.0.0.0（允许局域网访问）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>端口</span>
+              <input id="srvPort" type="number" min="1" max="65535" step="1">
+            </label>
+            <label class="field span-2">
+              <span>管理密钥 / API Key</span>
+              <div class="input-row">
+                <input id="srvApiKey" type="text" autocomplete="off" placeholder="留空表示不启用密钥（不建议）">
+                <button id="genKeyBtn" class="btn ghost small" type="button">随机生成</button>
+              </div>
+              <small class="muted">管理页面解锁和 OpenAI 兼容接口共用这个密钥；修改后当前页面会自动使用新密钥。</small>
+            </label>
+            <label class="field span-2">
+              <span>数据目录（保存刷新后的 Token）</span>
+              <input id="srvDataDir" type="text">
+            </label>
+          </div>
+          <div class="form-actions">
+            <button id="saveServerBtn" class="btn primary">保存服务设置</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>接入信息（OpenAI 兼容）</h2>
+          <p class="muted">在 OpenCode 或其他 OpenAI 兼容客户端中填入以下信息即可使用本服务。</p>
+          <div class="kv-list">
+            <div class="kv">
+              <div class="kv-label">Base URL</div>
+              <div class="kv-value"><code id="infoBase">--</code><button class="btn ghost small copy-btn" data-copy-target="infoBase">复制</button></div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">API Key</div>
+              <div class="kv-value"><code id="infoKey">--</code><button class="btn ghost small copy-btn" data-copy-target="infoKey">复制</button></div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">模型规则</div>
+              <div class="kv-value">直接填下方「可用模型」里的模型名即可（<b>无需账号 ID</b>，多个账号自动轮换）；进阶：<code>账号ID/模型ID</code> 可指定账号</div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">配置文件</div>
+              <div class="kv-value"><code id="infoConfigPath">--</code></div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">数据目录</div>
+              <div class="kv-value"><code id="infoDataDir">--</code></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <h2>可用模型</h2>
+            <button id="loadModelsBtn" class="btn ghost small">刷新模型列表</button>
+          </div>
+          <p class="muted">下面是从你已启用的账号里查到的模型。在客户端里直接填模型名（例如 <code>deepseek-v4.1-flash</code>）即可，<b>不用手动切换或填写账号 ID</b>：每次请求会自动轮换账号，某个账号额度用完或登录失效会自动切到下一个。</p>
+          <div id="modelList" class="model-list"><div class="muted">正在获取可用模型…</div></div>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <p>本页面运行在你的本机，账号凭据只保存在本机配置与数据目录中。非官方工具，请仅用于自己的账号，注意账号安全。</p>
+      </footer>
+    </main>
+  </div>
+
+  <!-- 手动添加 / 编辑账号弹窗 -->
+  <div id="modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modalTitle">手动添加账号</h3>
+        <button id="modalClose" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="accId">
+        <div class="form-grid">
+          <label class="field">
+            <span>备注名</span>
+            <input id="accLabel" type="text" maxlength="60" placeholder="例如：我的国际版账号">
+          </label>
+          <label class="field">
+            <span>版本</span>
+            <select id="accEdition">
+              <option value="ai">国际版（workbuddy.ai）</option>
+              <option value="cn">国内版（workbuddy.cn）</option>
+            </select>
+          </label>
+          <label class="field span-2">
+            <span>refreshToken <b class="req">*</b></span>
+            <textarea id="accRefreshToken" rows="3" placeholder="粘贴 refreshToken（新账号必填；编辑时留空表示不修改）"></textarea>
+            <small class="muted">推荐直接使用页面顶部的「授权登录」自动获取，不需要手动填写。</small>
+          </label>
+          <label class="field">
+            <span>用户 ID（可选）</span>
+            <input id="accPrincipal" type="text" placeholder="一般留空即可">
+          </label>
+          <label class="field">
+            <span>代理地址（可选）</span>
+            <input id="accProxy" type="text" placeholder="http://127.0.0.1:7890">
+          </label>
+          <label class="field">
+            <span>Clash 节点（可选）</span>
+            <select id="accClashNode">
+              <option value="">不使用（直连 / 自定义代理）</option>
+            </select>
+          </label>
+          <label class="field span-2 switch-field">
+            <span>启用此账号</span>
+            <input id="accEnabled" type="checkbox" class="switch" checked>
+          </label>
+        </div>
+        <details class="advanced">
+          <summary>签到时间设置（可选）</summary>
+          <div class="form-grid">
+            <label class="field switch-field span-2">
+              <span>参与自动签到</span>
+              <input id="accCheckinEnabled" type="checkbox" class="switch" checked>
+            </label>
+            <label class="field">
+              <span>小时（0-23）</span>
+              <input id="accHour" type="number" min="0" max="23" step="1">
+            </label>
+            <label class="field">
+              <span>分钟（0-59）</span>
+              <input id="accMinute" type="number" min="0" max="59" step="1">
+            </label>
+            <label class="field">
+              <span>随机浮动（± 分钟）</span>
+              <input id="accJitter" type="number" min="0" max="180" step="1">
+            </label>
+          </div>
+        </details>
+      </div>
+      <div class="modal-foot">
+        <button id="modalCancel" class="btn ghost">取消</button>
+        <button id="modalSave" class="btn primary">保存账号</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 导出 / 导入 refreshToken 弹窗 -->
+  <div id="shareModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="shareTitle">导出 refreshToken</h3>
+        <button id="shareClose" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="shareDesc" class="muted"></p>
+        <textarea id="shareText" class="share-text" rows="9" spellcheck="false"></textarea>
+        <div id="shareResult" class="share-result hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="shareCloseBtn" class="btn ghost">关闭</button>
+        <button id="shareCopyBtn" class="btn ghost">复制内容</button>
+        <button id="shareActionBtn" class="btn primary">复制分享码</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+</body>
+</html>
